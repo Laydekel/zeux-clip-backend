@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -331,38 +332,58 @@ def _run_download(job_id: str, url: str):
     cookies = _cookies_path()
     if cookies:
         cmd += ["--cookies", cookies]
+    cmd[0:1] = [sys.executable, "-m", "yt_dlp"]
     cmd.append(url)
-    try:
-        child_env = dict(os.environ)
-        child_env["PYTHONUNBUFFERED"] = "1"
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
-        for line in proc.stdout:
-            line = line.strip()
-            m = None
-            if line.startswith("download:"):
-                m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
-            elif re.fullmatch(r"\d+(?:\.\d+)?%", line):
-                m = re.match(r"(\d+(?:\.\d+)?)%", line)
-            if m:
-                job["phase"] = "Descargando el video…"
-                val = float(m.group(1))
-                if val > job["pct"]:
-                    job["pct"] = min(val, 96.0)
-            elif "[Merger]" in line or "Merging" in line:
-                job["phase"] = "Preparando el archivo…"
-                job["pct"] = max(job["pct"], 97.0)
-        proc.wait(timeout=1200)
-        files = [f for f in os.listdir(_JOBS_DIR) if f.startswith(job_id + ".")]
-        if proc.returncode == 0 and files:
-            job["file"] = os.path.join(_JOBS_DIR, files[0])
-            job["pct"] = 100.0
-            job["status"] = "done"
-        else:
+    # YouTube falla de forma intermitente (red, clientes, muro anti-bots):
+    # una sola intentona no basta. Se reintenta hasta 3 veces, limpiando los
+    # parciales entre intentos; el crédito solo se pierde si todo falla.
+    for attempt in range(3):
+        if attempt:
+            job["phase"] = "Reintentando la descarga…"
+            job["pct"] = 0.0
+            for _f in os.listdir(_JOBS_DIR):
+                if _f.startswith(job_id + "."):
+                    try:
+                        os.remove(os.path.join(_JOBS_DIR, _f))
+                    except OSError:
+                        pass
+            time.sleep(3)
+        try:
+            child_env = dict(os.environ)
+            child_env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
+            for line in proc.stdout:
+                line = line.strip()
+                m = None
+                if line.startswith("download:"):
+                    m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+                elif re.fullmatch(r"\d+(?:\.\d+)?%", line):
+                    m = re.match(r"(\d+(?:\.\d+)?)%", line)
+                if m:
+                    job["phase"] = "Descargando el video…"
+                    val = float(m.group(1))
+                    if val > job["pct"]:
+                        job["pct"] = min(val, 96.0)
+                elif "[Merger]" in line or "Merging" in line:
+                    job["phase"] = "Preparando el archivo…"
+                    job["pct"] = max(job["pct"], 97.0)
+            proc.wait(timeout=1200)
+            files = [f for f in os.listdir(_JOBS_DIR) if f.startswith(job_id + ".")]
+            if proc.returncode == 0 and files:
+                job["file"] = os.path.join(_JOBS_DIR, files[0])
+                job["pct"] = 100.0
+                job["status"] = "done"
+                break
             job["status"] = "error"
             job["error"] = "No se pudo descargar el video."
-    except Exception as exc:  # noqa: BLE001
-        job["status"] = "error"
-        job["error"] = str(exc)[:200]
+        except Exception as exc:  # noqa: BLE001
+            job["status"] = "error"
+            job["error"] = str(exc)[:200]
+        if job["status"] == "error" and attempt < 2:
+            # La página abandona el trabajo si ve «error»: entre reintentos
+            # el estado visible sigue siendo «descargando».
+            job["status"] = "downloading"
+            job["error"] = ""
     if job["status"] == "error" and job.get("consumed"):
         _refund_credit(job.get("user_id"))
         if job.get("live"):
