@@ -378,6 +378,99 @@ def fetch_file(request: Request, job: str = Query(..., min_length=4, max_length=
     )
 
 
+# --- Transcripción automática (subtítulos reales con Whisper) -----------------
+_WHISPER = {"model": None}
+_TRANSCRIBE_CACHE = {}
+
+
+def _whisper_model():
+    if _WHISPER["model"] is None:
+        import sys
+
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ts-spaces", "generador-de-clips", "server")
+        sys.path.insert(0, os.path.join(base, "vendor-whisper"))
+        from faster_whisper import WhisperModel
+
+        _WHISPER["model"] = WhisperModel(
+            os.path.join(base, "models", "faster-whisper-base"),
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=2,
+        )
+    return _WHISPER["model"]
+
+
+@app.post("/transcribe")
+def transcribe(request: Request, payload: dict):
+    if _proxy_enabled():
+        return _proxy_json(request, "/transcribe", payload)
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    job_id = str(payload.get("job", ""))
+    data = _JOBS.get(job_id)
+    if data is None or data["status"] != "done" or not data.get("file"):
+        return JSONResponse(status_code=409, content={"ok": False, "error": "Primero termina de cargar el video."})
+    try:
+        start = max(0.0, float(payload.get("start", 0)))
+        end = float(payload.get("end", 0))
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Tramo no válido."})
+    dur = end - start
+    if dur <= 0 or dur > 300:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "El tramo debe durar entre 1 segundo y 5 minutos para transcribirlo."})
+    key = (job_id, round(start), round(end))
+    if key in _TRANSCRIBE_CACHE:
+        return _TRANSCRIBE_CACHE[key]
+    wav = os.path.join(_JOBS_DIR, job_id + "-audio.wav")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", data["file"], "-vn", "-ac", "1", "-ar", "16000", wav],
+            capture_output=True, timeout=120, check=True,
+        )
+        segments, _info = _whisper_model().transcribe(wav, language="es", beam_size=1, vad_filter=True)
+        raw = []
+        for seg in segments:
+            text = (seg.text or "").strip()
+            if text:
+                raw.append((float(seg.start), float(seg.end), text))
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=500, content={"ok": False, "error": "No se pudo transcribir el audio: " + str(exc)[:160]})
+    finally:
+        if os.path.exists(wav):
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
+    # Repartir en líneas cortas (≤42 caracteres) con tiempos proporcionales
+    cues = []
+    for s0, s1, text in raw:
+        words = text.split()
+        chunks, cur = [], ""
+        for w in words:
+            if len(cur) + len(w) + 1 > 42 and cur:
+                chunks.append(cur)
+                cur = w
+            else:
+                cur = (cur + " " + w).strip()
+        if cur:
+            chunks.append(cur)
+        total = sum(max(4, len(c)) for c in chunks) or 1
+        acc = s0
+        for c in chunks:
+            nxt = acc + (max(4, len(c)) / total) * (s1 - s0)
+            cues.append({"from": round(acc, 2), "to": round(nxt, 2), "text": c})
+            acc = nxt
+    # Sin huecos: cada subtítulo llega hasta el inicio del siguiente
+    for i in range(len(cues) - 1):
+        cues[i]["to"] = cues[i + 1]["from"]
+    if cues:
+        cues[-1]["to"] = round(dur, 2)
+        cues[0]["from"] = 0.0
+    result = {"ok": True, "cues": cues, "text": "\n".join(c["text"] for c in cues)}
+    _TRANSCRIBE_CACHE[key] = result
+    return result
+
+
 # --- Cuentas de usuario (paso 1 de la versión de pago) -----------------------
 # Registro con aprobación del administrador. La primera cuenta registrada con
 # el correo del dueño se convierte en admin (owner) automáticamente; el resto
