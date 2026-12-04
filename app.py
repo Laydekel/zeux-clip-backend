@@ -19,16 +19,21 @@ app.add_middleware(
 
 _lock = threading.Lock()
 
+# Clientes de YouTube alternativos: desde IPs de centros de datos el cliente
+# web normal suele recibir «Sign in to confirm you're not a bot»; estos
+# clientes alternos suelen pasar sin cookies.
 _YT_CLIENTS = ["android", "tv", "web_safari", "ios", "web"]
 
 
 def _cookies_path():
+    """Si existe la variable YT_COOKIES_B64 (cookies.txt en base64), la escribe
+    a un archivo temporal y devuelve su ruta; si no, None."""
     raw = os.environ.get("YT_COOKIES_B64", "").strip()
     if not raw:
         return None
     try:
         data = base64.b64decode(raw)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     path = os.path.join(tempfile.gettempdir(), "yt-cookies.txt")
     with open(path, "wb") as fh:
@@ -41,12 +46,13 @@ def _ydl_opts(extra=None):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": {"youtube": {"player_client": _YT_CLIENTS}},
     }
-    try:
+    # En máquinas cuya IP no está bloqueada por YouTube (ZEUX_PLAIN=1) el
+    # cliente normal funciona; los clientes alternos + impersonate son el
+    # plan B para IPs de centros de datos (Render).
+    if os.environ.get("ZEUX_PLAIN") != "1":
+        opts["extractor_args"] = {"youtube": {"player_client": _YT_CLIENTS}}
         opts["impersonate"] = "chrome"
-    except Exception:
-        pass
     cookies = _cookies_path()
     if cookies:
         opts["cookiefile"] = cookies
@@ -60,8 +66,33 @@ def health():
     return {"ok": True}
 
 
+# --- Descubrimiento dinámico -------------------------------------------------
+# La página pública no conoce la dirección del servidor activo (el túnel
+# gratuito cambia de URL); la consulta aquí. El vigilante de la máquina
+# principal registra su URL actual con una clave compartida.
+_CURRENT = {"url": ""}
+
+
+@app.post("/register")
+def register(payload: dict):
+    key = os.environ.get("ZEUX_REGISTER_KEY", "")
+    if not key or payload.get("key") != key:
+        return JSONResponse(status_code=403, content={"ok": False})
+    url = str(payload.get("url", "")).strip().rstrip("/")
+    if not url.startswith("https://"):
+        return JSONResponse(status_code=400, content={"ok": False})
+    _CURRENT["url"] = url
+    return {"ok": True, "url": url}
+
+
+@app.get("/backend-url")
+def backend_url():
+    return {"ok": True, "url": _CURRENT["url"]}
+
+
 @app.get("/info")
 def info(url: str = Query(..., min_length=8, max_length=2000)):
+    """Lee la información de un video publicado (YouTube/Facebook) sin descargarlo."""
     try:
         import yt_dlp
 
@@ -75,29 +106,37 @@ def info(url: str = Query(..., min_length=8, max_length=2000)):
             "is_live": bool(data.get("is_live")),
             "webpage_url": data.get("webpage_url"),
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)[:300]})
 
 
 @app.get("/fetch")
 def fetch(url: str = Query(..., min_length=8, max_length=2000)):
+    """Descarga el video (máx. 720p, MP4) y lo entrega al navegador con CORS abierto."""
     with _lock:
         tmpdir = tempfile.mkdtemp(prefix="zeux-")
         outtmpl = os.path.join(tmpdir, "video.%(ext)s")
         cmd = [
             "yt-dlp",
             "-f",
-            "best[ext=mp4][height<=720]/best[height<=720]/best",
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
             "--merge-output-format",
             "mp4",
             "--no-playlist",
-            "--extractor-args",
-            "youtube:player_client=" + ",".join(_YT_CLIENTS),
-            "--impersonate",
-            "chrome",
             "-o",
             outtmpl,
         ]
+        if os.environ.get("ZEUX_PLAIN") != "1":
+            cmd += [
+                "--extractor-args",
+                "youtube:player_client=" + ",".join(_YT_CLIENTS),
+                "--impersonate",
+                "chrome",
+            ]
+        else:
+            # En esta máquina hay Node: con él yt-dlp resuelve los formatos
+            # completos de YouTube (sin él solo ofrece formatos parciales).
+            cmd += ["--js-runtimes", "node"]
         cookies = _cookies_path()
         if cookies:
             cmd += ["--cookies", cookies]
