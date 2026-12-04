@@ -273,6 +273,7 @@ def _run_download(job_id: str, url: str):
         "mp4",
         "--no-playlist",
         "--newline",
+        "--progress",
         "--progress-template",
         "download:%(progress._percent_str)s",
         "-o",
@@ -292,15 +293,21 @@ def _run_download(job_id: str, url: str):
         cmd += ["--cookies", cookies]
     cmd.append(url)
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        child_env = dict(os.environ)
+        child_env["PYTHONUNBUFFERED"] = "1"
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
         for line in proc.stdout:
             line = line.strip()
+            m = None
             if line.startswith("download:"):
+                m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+            elif re.fullmatch(r"\d+(?:\.\d+)?%", line):
+                m = re.match(r"(\d+(?:\.\d+)?)%", line)
+            if m:
                 job["phase"] = "Descargando el video…"
-                try:
-                    job["pct"] = float(line.split(":", 1)[1].replace("%", "").strip())
-                except ValueError:
-                    pass
+                val = float(m.group(1))
+                if val > job["pct"]:
+                    job["pct"] = min(val, 96.0)
             elif "[Merger]" in line or "Merging" in line:
                 job["phase"] = "Preparando el archivo…"
                 job["pct"] = max(job["pct"], 97.0)
