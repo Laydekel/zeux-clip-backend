@@ -11,7 +11,7 @@ import time
 
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 app = FastAPI(title="Zeux Clip Backend")
 
@@ -95,9 +95,86 @@ def backend_url():
     return {"ok": True, "url": _CURRENT["url"]}
 
 
+# --- Proxy hacia el servidor activo ------------------------------------------
+# En Render (ZEUX_PROXY=1) las rutas de trabajo no se ejecutan localmente:
+# se reenvían al servidor registrado (la máquina cuya IP YouTube no bloquea).
+# Así el navegador solo habla con Render (dirección fija y sin pantallas
+# intermedias de los túneles gratuitos) y Render habla con el servidor
+# activo de servidor a servidor.
+import json as _json
+import urllib.error as _urlerr
+import urllib.request as _urlreq
+
+
+def _proxy_enabled() -> bool:
+    return os.environ.get("ZEUX_PROXY") == "1"
+
+
+def _proxy_json(request: Request, path: str, payload=None):
+    base = _CURRENT["url"]
+    if not base:
+        return JSONResponse(status_code=503, content={"ok": False, "error": "El servidor de Zeux Clip no está disponible ahora mismo. Inténtalo en unos minutos."})
+    qs = request.url.query
+    url = base + path + (("?" + qs) if qs else "")
+    headers = {}
+    auth = request.headers.get("authorization")
+    if auth:
+        headers["Authorization"] = auth
+    data = None
+    if payload is not None:
+        data = _json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = _urlreq.Request(url, data=data, headers=headers, method=request.method)
+    try:
+        with _urlreq.urlopen(req, timeout=180) as resp:
+            return JSONResponse(status_code=resp.status, content=_json.loads(resp.read().decode() or "{}"))
+    except _urlerr.HTTPError as exc:
+        try:
+            body = _json.loads(exc.read().decode() or "{}")
+        except Exception:  # noqa: BLE001
+            body = {"ok": False, "error": "Error del servidor."}
+        return JSONResponse(status_code=exc.code, content=body)
+    except Exception:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"ok": False, "error": "El servidor de Zeux Clip no respondió. Inténtalo en unos minutos."})
+
+
+def _proxy_stream(request: Request, path: str):
+    base = _CURRENT["url"]
+    if not base:
+        return JSONResponse(status_code=503, content={"ok": False, "error": "El servidor de Zeux Clip no está disponible ahora mismo. Inténtalo en unos minutos."})
+    qs = request.url.query
+    url = base + path + (("?" + qs) if qs else "")
+    headers = {}
+    auth = request.headers.get("authorization")
+    if auth:
+        headers["Authorization"] = auth
+    req = _urlreq.Request(url, headers=headers, method="GET")
+    try:
+        resp = _urlreq.urlopen(req, timeout=900)
+    except _urlerr.HTTPError as exc:
+        return JSONResponse(status_code=exc.code, content={"ok": False, "error": "El servidor no pudo descargar ese video."})
+    except Exception:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"ok": False, "error": "El servidor de Zeux Clip no respondió. Inténtalo en unos minutos."})
+
+    def gen():
+        while True:
+            chunk = resp.read(262144)
+            if not chunk:
+                break
+            yield chunk
+
+    out_headers = {}
+    length = resp.headers.get("Content-Length")
+    if length:
+        out_headers["Content-Length"] = length
+    return StreamingResponse(gen(), media_type=resp.headers.get_content_type() or "video/mp4", headers=out_headers)
+
+
 @app.get("/info")
 def info(request: Request, url: str = Query(..., min_length=8, max_length=2000)):
     """Lee la información de un video publicado (YouTube/Facebook) sin descargarlo."""
+    if _proxy_enabled():
+        return _proxy_json(request, "/info")
     if not _current_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
     try:
@@ -120,6 +197,8 @@ def info(request: Request, url: str = Query(..., min_length=8, max_length=2000))
 @app.get("/fetch")
 def fetch(request: Request, url: str = Query(..., min_length=8, max_length=2000)):
     """Descarga el video (máx. 720p, MP4) y lo entrega al navegador con CORS abierto."""
+    if _proxy_enabled():
+        return _proxy_stream(request, "/fetch")
     if not _current_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
     with _lock:
@@ -252,7 +331,9 @@ def _require_admin(request: Request):
 
 
 @app.post("/auth/register")
-def auth_register(payload: dict):
+def auth_register(request: Request, payload: dict):
+    if _proxy_enabled():
+        return _proxy_json(request, "/auth/register", payload)
     if payload.get("terms") is not True:
         return JSONResponse(status_code=400, content={"ok": False, "error": "Debes aceptar los Términos de Uso y Condiciones para crear tu cuenta."})
     name = str(payload.get("name", "")).strip()[:80]
@@ -302,7 +383,9 @@ def auth_register(payload: dict):
 
 
 @app.post("/auth/login")
-def auth_login(payload: dict):
+def auth_login(request: Request, payload: dict):
+    if _proxy_enabled():
+        return _proxy_json(request, "/auth/login", payload)
     email = str(payload.get("email", "")).strip().lower()[:120]
     password = str(payload.get("password", ""))
     conn = _db()
@@ -329,6 +412,8 @@ def auth_login(payload: dict):
 
 @app.get("/auth/me")
 def auth_me(request: Request):
+    if _proxy_enabled():
+        return _proxy_json(request, "/auth/me")
     user = _current_user(request)
     if user is None:
         return JSONResponse(status_code=401, content={"ok": False})
@@ -337,6 +422,8 @@ def auth_me(request: Request):
 
 @app.post("/auth/logout")
 def auth_logout(request: Request):
+    if _proxy_enabled():
+        return _proxy_json(request, "/auth/logout", {})
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         conn = _db()
@@ -350,6 +437,8 @@ def auth_logout(request: Request):
 
 @app.get("/admin/users")
 def admin_users(request: Request):
+    if _proxy_enabled():
+        return _proxy_json(request, "/admin/users")
     if _require_admin(request) is None:
         return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
     conn = _db()
@@ -362,6 +451,8 @@ def admin_users(request: Request):
 
 @app.post("/admin/users/{user_id}/action")
 def admin_user_action(request: Request, user_id: int, payload: dict):
+    if _proxy_enabled():
+        return _proxy_json(request, f"/admin/users/{user_id}/action", payload)
     admin = _require_admin(request)
     if admin is None:
         return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
@@ -400,6 +491,8 @@ def admin_user_action(request: Request, user_id: int, payload: dict):
 @app.post("/admin/users")
 def admin_create_user(request: Request, payload: dict):
     """El admin crea una cuenta directamente (nace activa; sirve para demos)."""
+    if _proxy_enabled():
+        return _proxy_json(request, "/admin/users", payload)
     if _require_admin(request) is None:
         return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
     name = str(payload.get("name", "")).strip()[:80]
