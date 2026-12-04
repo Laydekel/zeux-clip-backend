@@ -23,6 +23,7 @@ app.add_middleware(
 )
 
 _lock = threading.Lock()
+_INFO_CACHE = {}
 
 # Clientes de YouTube alternativos: desde IPs de centros de datos el cliente
 # web normal suele recibir «Sign in to confirm you're not a bot»; estos
@@ -177,12 +178,15 @@ def info(request: Request, url: str = Query(..., min_length=8, max_length=2000))
         return _proxy_json(request, "/info")
     if not _current_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    cached = _INFO_CACHE.get(url)
+    if cached and time.time() - cached[0] < 600:
+        return cached[1]
     try:
         import yt_dlp
 
         with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
             data = ydl.extract_info(url, download=False)
-        return {
+        result = {
             "ok": True,
             "title": data.get("title"),
             "duration": data.get("duration"),
@@ -190,6 +194,8 @@ def info(request: Request, url: str = Query(..., min_length=8, max_length=2000))
             "is_live": bool(data.get("is_live")),
             "webpage_url": data.get("webpage_url"),
         }
+        _INFO_CACHE[url] = (time.time(), result)
+        return result
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)[:300]})
 
@@ -244,6 +250,125 @@ def fetch(request: Request, url: str = Query(..., min_length=8, max_length=2000)
             filename="zeux-video.mp4",
             headers={"Access-Control-Allow-Origin": "*"},
         )
+
+
+# --- Descarga por trabajos (flujo web) ---------------------------------------
+# La descarga larga no debe dejar una petición abierta minutos sin enviar
+# datos (los navegadores y túneles la cortan). La página inicia un trabajo,
+# consulta su progreso real cada 2 s y al final recoge el archivo, que ya
+# baja al instante.
+_JOBS = {}
+_JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+os.makedirs(_JOBS_DIR, exist_ok=True)
+
+
+def _run_download(job_id: str, url: str):
+    job = _JOBS[job_id]
+    outtmpl = os.path.join(_JOBS_DIR, job_id + ".%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "-f",
+        "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "--merge-output-format",
+        "mp4",
+        "--no-playlist",
+        "--newline",
+        "--progress-template",
+        "download:%(progress._percent_str)s",
+        "-o",
+        outtmpl,
+    ]
+    if os.environ.get("ZEUX_PLAIN") != "1":
+        cmd += [
+            "--extractor-args",
+            "youtube:player_client=" + ",".join(_YT_CLIENTS),
+            "--impersonate",
+            "chrome",
+        ]
+    else:
+        cmd += ["--js-runtimes", "node"]
+    cookies = _cookies_path()
+    if cookies:
+        cmd += ["--cookies", cookies]
+    cmd.append(url)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("download:"):
+                job["phase"] = "Descargando el video…"
+                try:
+                    job["pct"] = float(line.split(":", 1)[1].replace("%", "").strip())
+                except ValueError:
+                    pass
+            elif "[Merger]" in line or "Merging" in line:
+                job["phase"] = "Preparando el archivo…"
+                job["pct"] = max(job["pct"], 97.0)
+        proc.wait(timeout=1200)
+        files = [f for f in os.listdir(_JOBS_DIR) if f.startswith(job_id + ".")]
+        if proc.returncode == 0 and files:
+            job["file"] = os.path.join(_JOBS_DIR, files[0])
+            job["pct"] = 100.0
+            job["status"] = "done"
+        else:
+            job["status"] = "error"
+            job["error"] = "No se pudo descargar el video."
+    except Exception as exc:  # noqa: BLE001
+        job["status"] = "error"
+        job["error"] = str(exc)[:200]
+
+
+@app.post("/fetch-start")
+def fetch_start(request: Request, payload: dict):
+    if _proxy_enabled():
+        return _proxy_json(request, "/fetch-start", payload)
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    url = str(payload.get("url", "")).strip()
+    if len(url) < 8 or len(url) > 2000:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Enlace no válido."})
+    # Limpieza de trabajos viejos (más de 1 hora)
+    now = time.time()
+    for jid in [k for k, v in list(_JOBS.items()) if now - v["created"] > 3600]:
+        old = _JOBS.pop(jid, None)
+        if old and old.get("file") and os.path.exists(old["file"]):
+            try:
+                os.remove(old["file"])
+            except OSError:
+                pass
+    job_id = secrets.token_hex(8)
+    _JOBS[job_id] = {"status": "downloading", "pct": 0.0, "phase": "Analizando el enlace…", "created": now, "file": None, "error": ""}
+    threading.Thread(target=_run_download, args=(job_id, url), daemon=True).start()
+    return {"ok": True, "job": job_id}
+
+
+@app.get("/fetch-status")
+def fetch_status(request: Request, job: str = Query(..., min_length=4, max_length=64)):
+    if _proxy_enabled():
+        return _proxy_json(request, "/fetch-status")
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    data = _JOBS.get(job)
+    if data is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "Trabajo no encontrado."})
+    return {"ok": True, "status": data["status"], "pct": data["pct"], "phase": data["phase"], "error": data["error"]}
+
+
+@app.get("/fetch-file")
+def fetch_file(request: Request, job: str = Query(..., min_length=4, max_length=64)):
+    if _proxy_enabled():
+        return _proxy_stream(request, "/fetch-file")
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    data = _JOBS.get(job)
+    if data is None or data["status"] != "done" or not data.get("file"):
+        return JSONResponse(status_code=409, content={"ok": False, "error": "El archivo todavía no está listo."})
+    return FileResponse(
+        data["file"],
+        media_type="video/mp4",
+        filename="zeux-video.mp4",
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
 
 
 # --- Cuentas de usuario (paso 1 de la versión de pago) -----------------------
