@@ -53,6 +53,10 @@ def _ydl_opts(extra=None):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "retries": 10,
+        "extractor_retries": 5,
+        "fragment_retries": 10,
+        "retry_sleep": 1,
     }
     # En máquinas cuya IP no está bloqueada por YouTube (ZEUX_PLAIN=1) el
     # cliente normal funciona; los clientes alternos + impersonate son el
@@ -317,6 +321,12 @@ def _run_download(job_id: str, url: str):
         "--progress",
         "--progress-template",
         "download:%(progress._percent_str)s",
+        "--retries",
+        "10",
+        "--extractor-retries",
+        "5",
+        "--fragment-retries",
+        "10",
         "-o",
         outtmpl,
     ]
@@ -334,6 +344,7 @@ def _run_download(job_id: str, url: str):
         cmd += ["--cookies", cookies]
     cmd[0:1] = [sys.executable, "-m", "yt_dlp"]
     cmd.append(url)
+    _tail = []
     # YouTube falla de forma intermitente (red, clientes, muro anti-bots):
     # una sola intentona no basta. Se reintenta hasta 3 veces, limpiando los
     # parciales entre intentos; el crédito solo se pierde si todo falla.
@@ -354,6 +365,9 @@ def _run_download(job_id: str, url: str):
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
             for line in proc.stdout:
                 line = line.strip()
+                if line:
+                    _tail.append(line)
+                    del _tail[:-20]
                 m = None
                 if line.startswith("download:"):
                     m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
@@ -384,6 +398,13 @@ def _run_download(job_id: str, url: str):
             # el estado visible sigue siendo «descargando».
             job["status"] = "downloading"
             job["error"] = ""
+    if job["status"] == "error":
+        try:
+            with open(os.path.join(_JOBS_DIR, "job-errors.log"), "a", encoding="utf-8") as fh:
+                fh.write("\n=== %s job=%s url=%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), job_id, url))
+                fh.write("\n".join(_tail) + "\n")
+        except OSError:
+            pass
     if job["status"] == "error" and job.get("consumed"):
         _refund_credit(job.get("user_id"))
         if job.get("live"):
