@@ -330,6 +330,33 @@ def _run_download(job_id: str, url: str):
         _refund_credit(job.get("user_id"))
 
 
+@app.post("/billing/subscription")
+def billing_subscription(request: Request, payload: dict):
+    """Registra el ID de suscripción de PayPal que el usuario acaba de crear."""
+    if _proxy_enabled():
+        return _proxy_json(request, "/billing/subscription", payload)
+    user = _current_user(request)
+    if user is None:
+        return JSONResponse(status_code=401, content={"ok": False})
+    sid = str(payload.get("subscription_id", "")).strip()[:64]
+    period = str(payload.get("period", "monthly"))
+    if period not in ("monthly", "yearly"):
+        period = "monthly"
+    if not sid:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Falta el ID de suscripción."})
+    conn = _db()
+    try:
+        conn.execute(
+            "INSERT INTO payments(user_id, provider, period, amount, currency, txn, status, ts, by_admin) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (user["id"], "paypal", period, _PRO_PRICES[period], "USD", sid, "created", int(time.time()), None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
 @app.post("/usage/clip")
 def usage_clip(request: Request, payload: dict):
     """Registra la generación de un clip desde un archivo subido (sin descarga)."""
@@ -777,6 +804,13 @@ def _public_user(row, conn=None, admin=False) -> dict:
         data["pending_count"] = conn.execute(
             "SELECT COUNT(*) AS c FROM users WHERE status = 'pending'"
         ).fetchone()["c"]
+    if admin and conn is not None:
+        pay = conn.execute(
+            "SELECT txn, status, period, ts FROM payments WHERE user_id = ? ORDER BY ts DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if pay:
+            data["subscription"] = {"id": pay["txn"], "status": pay["status"], "period": pay["period"], "ts": pay["ts"]}
     if admin:
         data["reg_ip"] = row["reg_ip"]
         data["fingerprint"] = (row["fingerprint"] or "")[:12]
