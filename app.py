@@ -67,6 +67,40 @@ def _ydl_opts(extra=None):
     return opts
 
 
+_CLIENT_RETRIES = [
+    None,
+    ["tv", "web"],
+    ["android", "ios"],
+    ["mweb", "web"],
+    ["web", "tv"],
+    ["ios", "android"],
+    ["tv"],
+    ["android"],
+]
+
+
+def _extract_info(url):
+    """extract_info con reintentos ante el muro anti-bots de YouTube."""
+    import yt_dlp
+
+    last_exc = None
+    for clients in _CLIENT_RETRIES:
+        opts = _ydl_opts()
+        if clients:
+            ea = dict(opts.get("extractor_args") or {})
+            yt = dict(ea.get("youtube") or {})
+            yt["player_client"] = clients
+            ea["youtube"] = yt
+            opts["extractor_args"] = ea
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            time.sleep(1)
+    raise last_exc
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -185,10 +219,7 @@ def info(request: Request, url: str = Query(..., min_length=8, max_length=2000))
     if cached and time.time() - cached[0] < 600:
         return cached[1]
     try:
-        import yt_dlp
-
-        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            data = ydl.extract_info(url, download=False)
+        data = _extract_info(url)
         result = {
             "ok": True,
             "title": data.get("title"),
@@ -779,10 +810,7 @@ def _url_is_live(url):
     if cached and time.time() - cached[0] < 600:
         return bool(cached[1].get("is_live"))
     try:
-        import yt_dlp
-
-        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            data = ydl.extract_info(url, download=False)
+        data = _extract_info(url)
         result = {
             "ok": True,
             "title": data.get("title"),
