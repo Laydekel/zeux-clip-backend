@@ -208,8 +208,14 @@ def fetch(request: Request, url: str = Query(..., min_length=8, max_length=2000)
     """Descarga el video (máx. 720p, MP4) y lo entrega al navegador con CORS abierto."""
     if _proxy_enabled():
         return _proxy_stream(request, "/fetch")
-    if not _current_user(request):
+    _u = _current_user(request)
+    if not _u:
         return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    _is_live, _live_err = _live_gate(request, _u, url)
+    if _live_err is not None:
+        return _live_err
+    if _is_live:
+        _log_live_attempt(request, _u["id"])
     with _lock:
         tmpdir = tempfile.mkdtemp(prefix="zeux-")
         outtmpl = os.path.join(tmpdir, "video.%(ext)s")
@@ -328,6 +334,8 @@ def _run_download(job_id: str, url: str):
         job["error"] = str(exc)[:200]
     if job["status"] == "error" and job.get("consumed"):
         _refund_credit(job.get("user_id"))
+        if job.get("live"):
+            _refund_live(job.get("user_id"))
 
 
 @app.post("/billing/subscription")
@@ -415,11 +423,16 @@ def fetch_start(request: Request, payload: dict):
                 os.remove(old["file"])
             except OSError:
                 pass
+    is_live, live_err = _live_gate(request, user, url)
+    if live_err is not None:
+        return live_err
     ok_credit, plan_info, credit_err = _consume_credit(request, user, "fetch")
     if not ok_credit:
         return JSONResponse(status_code=402, content={"ok": False, "error": credit_err, "plan": plan_info})
+    if is_live and not plan_info["unlimited"]:
+        _log_live_attempt(request, user["id"])
     job_id = secrets.token_hex(8)
-    _JOBS[job_id] = {"status": "downloading", "pct": 0.0, "phase": "Analizando el enlace…", "created": now, "file": None, "error": "", "user_id": user["id"], "consumed": True}
+    _JOBS[job_id] = {"status": "downloading", "pct": 0.0, "phase": "Analizando el enlace…", "created": now, "file": None, "error": "", "user_id": user["id"], "consumed": True, "live": bool(is_live and not plan_info["unlimited"])}
     threading.Thread(target=_run_download, args=(job_id, url), daemon=True).start()
     return {"ok": True, "job": job_id}
 
@@ -666,12 +679,14 @@ def _plan_info(row, conn=None) -> dict:
     if role == "admin" or plan == "owner":
         return {"effective": "owner", "unlimited": True, "clips_used": row["clips_used"] or 0,
                 "clips_limit": None, "clips_left": None, "trial_days_left": None,
-                "trial_end": None, "pro_until": None, "can_generate": True}
+                "trial_end": None, "pro_until": None, "can_generate": True,
+                "live_limit": None, "live_used_today": 0}
     pro_until = row["pro_until"]
     if plan == "pro" and (pro_until is None or pro_until > now):
         return {"effective": "pro", "unlimited": True, "clips_used": row["clips_used"] or 0,
                 "clips_limit": None, "clips_left": None, "trial_days_left": None,
-                "trial_end": None, "pro_until": pro_until, "can_generate": True}
+                "trial_end": None, "pro_until": pro_until, "can_generate": True,
+                "live_limit": None, "live_used_today": 0}
     # Plan gratuito: la prueba corre desde la aprobación de la cuenta.
     trial_start = row["trial_start"]
     if trial_start is None and row["status"] == "active" and conn is not None:
@@ -683,7 +698,9 @@ def _plan_info(row, conn=None) -> dict:
         return {"effective": "free", "unlimited": False, "clips_used": used,
                 "clips_limit": _FREE_CLIPS, "clips_left": _FREE_CLIPS,
                 "trial_days_left": _FREE_DAYS, "trial_end": None,
-                "pro_until": pro_until, "can_generate": row["status"] == "active"}
+                "pro_until": pro_until, "can_generate": row["status"] == "active",
+                "live_limit": _LIVE_FREE_DAILY,
+                "live_used_today": _live_used_today(conn, row["id"]) if conn is not None else 0}
     trial_end = trial_start + _FREE_DAYS * 86400
     days_left = max(0, (trial_end - now + 86399) // 86400)
     clips_left = max(0, _FREE_CLIPS - used)
@@ -692,7 +709,9 @@ def _plan_info(row, conn=None) -> dict:
             "clips_limit": _FREE_CLIPS, "clips_left": clips_left,
             "trial_days_left": days_left, "trial_end": trial_end,
             "pro_until": pro_until,
-            "can_generate": (not expired) and clips_left > 0}
+            "can_generate": (not expired) and clips_left > 0,
+            "live_limit": _LIVE_FREE_DAILY,
+            "live_used_today": _live_used_today(conn, row["id"]) if conn is not None else 0}
 
 
 def _log_event(conn, user_id, kind, ip="", fingerprint=""):
@@ -725,6 +744,99 @@ def _consume_credit(request: Request, user, kind: str):
         conn.commit()
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
         return True, _plan_info(row, conn), ""
+    finally:
+        conn.close()
+
+
+_LIVE_FREE_DAILY = 1
+
+
+def _ast_day_start(ts=None):
+    """Inicio del día de hoy en hora de República Dominicana (UTC-4)."""
+    import datetime as _dt
+
+    tz = _dt.timezone(_dt.timedelta(hours=-4))
+    now = _dt.datetime.fromtimestamp(ts if ts is not None else time.time(), tz)
+    return int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def _live_used_today(conn, user_id):
+    start = _ast_day_start()
+    live = conn.execute(
+        "SELECT COUNT(*) AS n FROM usage_events WHERE user_id = ? AND kind = 'live' AND ts >= ?",
+        (user_id, start),
+    ).fetchone()["n"]
+    refunds = conn.execute(
+        "SELECT COUNT(*) AS n FROM usage_events WHERE user_id = ? AND kind = 'live_refund' AND ts >= ?",
+        (user_id, start),
+    ).fetchone()["n"]
+    return max(0, live - refunds)
+
+
+def _url_is_live(url):
+    """¿La URL es una transmisión en vivo? Usa la caché de /info si existe."""
+    cached = _INFO_CACHE.get(url)
+    if cached and time.time() - cached[0] < 600:
+        return bool(cached[1].get("is_live"))
+    try:
+        import yt_dlp
+
+        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+            data = ydl.extract_info(url, download=False)
+        result = {
+            "ok": True,
+            "title": data.get("title"),
+            "duration": data.get("duration"),
+            "thumbnail": data.get("thumbnail"),
+            "is_live": bool(data.get("is_live")),
+            "webpage_url": data.get("webpage_url"),
+        }
+        _INFO_CACHE[url] = (time.time(), result)
+        return bool(data.get("is_live"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _live_gate(request, user, url):
+    """Puerta del en vivo: (es_en_vivo, respuesta_error_o_None)."""
+    if not _url_is_live(url):
+        return False, None
+    conn = _db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        info = _plan_info(row, conn)
+        if info["unlimited"]:
+            return True, None
+        if _live_used_today(conn, user["id"]) >= _LIVE_FREE_DAILY:
+            return True, JSONResponse(
+                status_code=402,
+                content={
+                    "ok": False,
+                    "error": "El plan Free permite crear clips de transmisiones en vivo 1 vez al día. Ya usaste tu intento de hoy: pásate a Pro para en vivo ilimitado.",
+                    "plan": info,
+                },
+            )
+        return True, None
+    finally:
+        conn.close()
+
+
+def _log_live_attempt(request, user_id):
+    conn = _db()
+    try:
+        _log_event(conn, user_id, "live", _client_ip(request), str(request.headers.get("x-fingerprint", ""))[:128])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _refund_live(user_id):
+    if not user_id:
+        return
+    conn = _db()
+    try:
+        _log_event(conn, user_id, "live_refund")
+        conn.commit()
     finally:
         conn.close()
 
