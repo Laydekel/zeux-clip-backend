@@ -198,6 +198,10 @@ def _db():
             user_id INTEGER NOT NULL,
             expires INTEGER NOT NULL)"""
     )
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN terms_accepted_at INTEGER")
+    except sqlite3.OperationalError:
+        pass  # la columna ya existe
     return conn
 
 
@@ -249,6 +253,8 @@ def _require_admin(request: Request):
 
 @app.post("/auth/register")
 def auth_register(payload: dict):
+    if payload.get("terms") is not True:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Debes aceptar los Términos de Uso y Condiciones para crear tu cuenta."})
     name = str(payload.get("name", "")).strip()[:80]
     email = str(payload.get("email", "")).strip().lower()[:120]
     password = str(payload.get("password", ""))
@@ -267,8 +273,8 @@ def auth_register(payload: dict):
         ).fetchone()
         salt = secrets.token_hex(16)
         conn.execute(
-            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at, terms_accepted_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 email,
                 name,
@@ -277,6 +283,7 @@ def auth_register(payload: dict):
                 "admin" if is_owner else "user",
                 "owner" if is_owner else "free",
                 "active" if is_owner else "pending",
+                int(time.time()),
                 int(time.time()),
             ),
         )
