@@ -1,10 +1,15 @@
 import base64
+import hashlib
 import os
+import re
+import secrets
+import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -13,7 +18,7 @@ app = FastAPI(title="Zeux Clip Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -91,8 +96,10 @@ def backend_url():
 
 
 @app.get("/info")
-def info(url: str = Query(..., min_length=8, max_length=2000)):
+def info(request: Request, url: str = Query(..., min_length=8, max_length=2000)):
     """Lee la información de un video publicado (YouTube/Facebook) sin descargarlo."""
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
     try:
         import yt_dlp
 
@@ -111,8 +118,10 @@ def info(url: str = Query(..., min_length=8, max_length=2000)):
 
 
 @app.get("/fetch")
-def fetch(url: str = Query(..., min_length=8, max_length=2000)):
+def fetch(request: Request, url: str = Query(..., min_length=8, max_length=2000)):
     """Descarga el video (máx. 720p, MP4) y lo entrega al navegador con CORS abierto."""
+    if not _current_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
     with _lock:
         tmpdir = tempfile.mkdtemp(prefix="zeux-")
         outtmpl = os.path.join(tmpdir, "video.%(ext)s")
@@ -156,3 +165,258 @@ def fetch(url: str = Query(..., min_length=8, max_length=2000)):
             filename="zeux-video.mp4",
             headers={"Access-Control-Allow-Origin": "*"},
         )
+
+
+# --- Cuentas de usuario (paso 1 de la versión de pago) -----------------------
+# Registro con aprobación del administrador. La primera cuenta registrada con
+# el correo del dueño se convierte en admin (owner) automáticamente; el resto
+# nace «pending» y no puede entrar hasta que el admin la apruebe.
+_ADMIN_EMAIL = "omarlaydeker@gmail.com"
+_DB_PATH = os.environ.get(
+    "ZEUX_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.db")
+)
+
+
+def _db():
+    conn = sqlite3.connect(_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            pass_hash TEXT NOT NULL,
+            salt TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            plan TEXT NOT NULL DEFAULT 'free',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS sessions(
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires INTEGER NOT NULL)"""
+    )
+    return conn
+
+
+def _hash_pw(password: str, salt_hex: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), bytes.fromhex(salt_hex), 200_000
+    ).hex()
+
+
+def _public_user(row) -> dict:
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "name": row["name"],
+        "role": row["role"],
+        "plan": row["plan"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
+
+
+def _current_user(request: Request):
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    token = auth[7:].strip()
+    if not token:
+        return None
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token = ? AND s.expires > ?",
+            (token, int(time.time())),
+        ).fetchone()
+        if row is None or row["status"] != "active":
+            return None
+        return row
+    finally:
+        conn.close()
+
+
+def _require_admin(request: Request):
+    user = _current_user(request)
+    if user is None or user["role"] != "admin":
+        return None
+    return user
+
+
+@app.post("/auth/register")
+def auth_register(payload: dict):
+    name = str(payload.get("name", "")).strip()[:80]
+    email = str(payload.get("email", "")).strip().lower()[:120]
+    password = str(payload.get("password", ""))
+    if not name:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Escribe tu nombre."})
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Ese correo no es válido."})
+    if len(password) < 8:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "La contraseña debe tener al menos 8 caracteres."})
+    conn = _db()
+    try:
+        if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            return JSONResponse(status_code=409, content={"ok": False, "error": "Ya existe una cuenta con ese correo."})
+        is_owner = email == _ADMIN_EMAIL and not conn.execute(
+            "SELECT 1 FROM users WHERE role = 'admin'"
+        ).fetchone()
+        salt = secrets.token_hex(16)
+        conn.execute(
+            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                email,
+                name,
+                _hash_pw(password, salt),
+                salt,
+                "admin" if is_owner else "user",
+                "owner" if is_owner else "free",
+                "active" if is_owner else "pending",
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "status": "active" if is_owner else "pending",
+            "message": (
+                "Cuenta de administrador creada. Ya puedes entrar."
+                if is_owner
+                else "Cuenta creada. Queda pendiente de aprobación del administrador."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/auth/login")
+def auth_login(payload: dict):
+    email = str(payload.get("email", "")).strip().lower()[:120]
+    password = str(payload.get("password", ""))
+    conn = _db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if row is None or not secrets.compare_digest(
+            _hash_pw(password, row["salt"]), row["pass_hash"]
+        ):
+            return JSONResponse(status_code=401, content={"ok": False, "error": "Correo o contraseña incorrectos."})
+        if row["status"] == "pending":
+            return JSONResponse(status_code=403, content={"ok": False, "error": "Tu cuenta está pendiente de aprobación del administrador."})
+        if row["status"] == "suspended":
+            return JSONResponse(status_code=403, content={"ok": False, "error": "Tu cuenta está suspendida. Habla con el administrador."})
+        token = secrets.token_hex(32)
+        conn.execute(
+            "INSERT INTO sessions(token, user_id, expires) VALUES(?,?,?)",
+            (token, row["id"], int(time.time()) + 30 * 24 * 3600),
+        )
+        conn.commit()
+        return {"ok": True, "token": token, "user": _public_user(row)}
+    finally:
+        conn.close()
+
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    user = _current_user(request)
+    if user is None:
+        return JSONResponse(status_code=401, content={"ok": False})
+    return {"ok": True, "user": _public_user(user)}
+
+
+@app.post("/auth/logout")
+def auth_logout(request: Request):
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        conn = _db()
+        try:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (auth[7:].strip(),))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True}
+
+
+@app.get("/admin/users")
+def admin_users(request: Request):
+    if _require_admin(request) is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
+    conn = _db()
+    try:
+        rows = conn.execute("SELECT * FROM users ORDER BY created_at").fetchall()
+        return {"ok": True, "users": [_public_user(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.post("/admin/users/{user_id}/action")
+def admin_user_action(request: Request, user_id: int, payload: dict):
+    admin = _require_admin(request)
+    if admin is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
+    action = str(payload.get("action", ""))
+    conn = _db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "Usuario no encontrado."})
+        if action == "delete":
+            if row["id"] == admin["id"]:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "No puedes eliminar tu propia cuenta."})
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        elif action == "approve":
+            conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (user_id,))
+        elif action == "suspend":
+            if row["id"] == admin["id"]:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "No puedes suspender tu propia cuenta."})
+            conn.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (user_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        elif action == "plan":
+            plan = str(payload.get("plan", ""))
+            if plan not in ("free", "pro", "owner"):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "Plan no válido."})
+            conn.execute("UPDATE users SET plan = ? WHERE id = ?", (plan, user_id))
+        else:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "Acción no válida."})
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return {"ok": True, "user": _public_user(row) if row else None}
+    finally:
+        conn.close()
+
+
+@app.post("/admin/users")
+def admin_create_user(request: Request, payload: dict):
+    """El admin crea una cuenta directamente (nace activa; sirve para demos)."""
+    if _require_admin(request) is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "Solo el administrador."})
+    name = str(payload.get("name", "")).strip()[:80]
+    email = str(payload.get("email", "")).strip().lower()[:120]
+    password = str(payload.get("password", ""))
+    plan = str(payload.get("plan", "free"))
+    if plan not in ("free", "pro"):
+        plan = "free"
+    if not name or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Nombre o correo no válidos."})
+    if len(password) < 8:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "La contraseña debe tener al menos 8 caracteres."})
+    conn = _db()
+    try:
+        if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            return JSONResponse(status_code=409, content={"ok": False, "error": "Ya existe una cuenta con ese correo."})
+        salt = secrets.token_hex(16)
+        cur = conn.execute(
+            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (email, name, _hash_pw(password, salt), salt, "user", plan, "active", int(time.time())),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return {"ok": True, "user": _public_user(row)}
+    finally:
+        conn.close()
