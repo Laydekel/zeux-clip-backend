@@ -1,3 +1,4 @@
+import base64
 import os
 import subprocess
 import tempfile
@@ -18,6 +19,41 @@ app.add_middleware(
 
 _lock = threading.Lock()
 
+_YT_CLIENTS = ["android", "tv", "web_safari", "ios", "web"]
+
+
+def _cookies_path():
+    raw = os.environ.get("YT_COOKIES_B64", "").strip()
+    if not raw:
+        return None
+    try:
+        data = base64.b64decode(raw)
+    except Exception:
+        return None
+    path = os.path.join(tempfile.gettempdir(), "yt-cookies.txt")
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+def _ydl_opts(extra=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "extractor_args": {"youtube": {"player_client": _YT_CLIENTS}},
+    }
+    try:
+        opts["impersonate"] = "chrome"
+    except Exception:
+        pass
+    cookies = _cookies_path()
+    if cookies:
+        opts["cookiefile"] = cookies
+    if extra:
+        opts.update(extra)
+    return opts
+
 
 @app.get("/health")
 def health():
@@ -26,11 +62,10 @@ def health():
 
 @app.get("/info")
 def info(url: str = Query(..., min_length=8, max_length=2000)):
-    """Lee la información de un video publicado (YouTube/Facebook) sin descargarlo."""
     try:
         import yt_dlp
 
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
             data = ydl.extract_info(url, download=False)
         return {
             "ok": True,
@@ -40,13 +75,12 @@ def info(url: str = Query(..., min_length=8, max_length=2000)):
             "is_live": bool(data.get("is_live")),
             "webpage_url": data.get("webpage_url"),
         }
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)[:300]})
 
 
 @app.get("/fetch")
 def fetch(url: str = Query(..., min_length=8, max_length=2000)):
-    """Descarga el video (máx. 720p, MP4) y lo entrega al navegador con CORS abierto."""
     with _lock:
         tmpdir = tempfile.mkdtemp(prefix="zeux-")
         outtmpl = os.path.join(tmpdir, "video.%(ext)s")
@@ -57,10 +91,17 @@ def fetch(url: str = Query(..., min_length=8, max_length=2000)):
             "--merge-output-format",
             "mp4",
             "--no-playlist",
+            "--extractor-args",
+            "youtube:player_client=" + ",".join(_YT_CLIENTS),
+            "--impersonate",
+            "chrome",
             "-o",
             outtmpl,
-            url,
         ]
+        cookies = _cookies_path()
+        if cookies:
+            cmd += ["--cookies", cookies]
+        cmd.append(url)
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         files = [f for f in os.listdir(tmpdir) if f.startswith("video.")]
         if proc.returncode != 0 or not files:
