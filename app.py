@@ -773,6 +773,10 @@ def _public_user(row, conn=None, admin=False) -> dict:
         "created_at": row["created_at"],
         "plan_info": _plan_info(row, conn),
     }
+    if conn is not None and row["role"] == "admin":
+        data["pending_count"] = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE status = 'pending'"
+        ).fetchone()["c"]
     if admin:
         data["reg_ip"] = row["reg_ip"]
         data["fingerprint"] = (row["fingerprint"] or "")[:12]
