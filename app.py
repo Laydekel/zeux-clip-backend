@@ -121,6 +121,9 @@ def _proxy_json(request: Request, path: str, payload=None):
     auth = request.headers.get("authorization")
     if auth:
         headers["Authorization"] = auth
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        headers["X-Forwarded-For"] = xff
     data = None
     if payload is not None:
         data = _json.dumps(payload).encode()
@@ -323,13 +326,55 @@ def _run_download(job_id: str, url: str):
     except Exception as exc:  # noqa: BLE001
         job["status"] = "error"
         job["error"] = str(exc)[:200]
+    if job["status"] == "error" and job.get("consumed"):
+        _refund_credit(job.get("user_id"))
+
+
+@app.post("/usage/clip")
+def usage_clip(request: Request, payload: dict):
+    """Registra la generación de un clip desde un archivo subido (sin descarga)."""
+    if _proxy_enabled():
+        return _proxy_json(request, "/usage/clip", payload)
+    user = _current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
+    ok_credit, plan_info, credit_err = _consume_credit(request, user, "upload")
+    if not ok_credit:
+        return JSONResponse(status_code=402, content={"ok": False, "error": credit_err, "plan": plan_info})
+    return {"ok": True, "plan": plan_info}
+
+
+@app.get("/billing/plans")
+def billing_plans(request: Request):
+    """Planes y enlaces de pago PayPal para el usuario actual."""
+    if _proxy_enabled():
+        return _proxy_json(request, "/billing/plans")
+    user = _current_user(request)
+    if user is None:
+        return JSONResponse(status_code=401, content={"ok": False})
+    conn = _db()
+    try:
+        info = _plan_info(user, conn)
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "plan": info,
+        "free": {"days": _FREE_DAYS, "clips": _FREE_CLIPS},
+        "pro": {
+            "monthly": {"price": _PRO_PRICES["monthly"], "url": _paypal_link(user["email"], "monthly")},
+            "yearly": {"price": _PRO_PRICES["yearly"], "url": _paypal_link(user["email"], "yearly")},
+        },
+        "receiver": _PAYPAL_EMAIL,
+    }
 
 
 @app.post("/fetch-start")
 def fetch_start(request: Request, payload: dict):
     if _proxy_enabled():
         return _proxy_json(request, "/fetch-start", payload)
-    if not _current_user(request):
+    user = _current_user(request)
+    if not user:
         return JSONResponse(status_code=401, content={"ok": False, "error": "Inicia sesión para usar Zeux Clip."})
     url = str(payload.get("url", "")).strip()
     if len(url) < 8 or len(url) > 2000:
@@ -343,8 +388,11 @@ def fetch_start(request: Request, payload: dict):
                 os.remove(old["file"])
             except OSError:
                 pass
+    ok_credit, plan_info, credit_err = _consume_credit(request, user, "fetch")
+    if not ok_credit:
+        return JSONResponse(status_code=402, content={"ok": False, "error": credit_err, "plan": plan_info})
     job_id = secrets.token_hex(8)
-    _JOBS[job_id] = {"status": "downloading", "pct": 0.0, "phase": "Analizando el enlace…", "created": now, "file": None, "error": ""}
+    _JOBS[job_id] = {"status": "downloading", "pct": 0.0, "phase": "Analizando el enlace…", "created": now, "file": None, "error": "", "user_id": user["id"], "consumed": True}
     threading.Thread(target=_run_download, args=(job_id, url), daemon=True).start()
     return {"ok": True, "job": job_id}
 
@@ -506,7 +554,206 @@ def _db():
         conn.execute("ALTER TABLE users ADD COLUMN terms_accepted_at INTEGER")
     except sqlite3.OperationalError:
         pass  # la columna ya existe
+    for col, decl in (
+        ("email_canon", "TEXT"),
+        ("reg_ip", "TEXT"),
+        ("fingerprint", "TEXT"),
+        ("trial_start", "INTEGER"),
+        ("pro_until", "INTEGER"),
+        ("clips_used", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+        except sqlite3.OperationalError:
+            pass  # la columna ya existe
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS usage_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            ts INTEGER NOT NULL,
+            ip TEXT,
+            fingerprint TEXT)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS payments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            period TEXT NOT NULL,
+            amount REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            txn TEXT,
+            status TEXT NOT NULL DEFAULT 'confirmed',
+            ts INTEGER NOT NULL,
+            by_admin INTEGER)"""
+    )
+    conn.commit()
     return conn
+
+
+# --- Planes, cuotas, anti-duplicados y pagos (Paso 2) -------------------------
+_PAYPAL_EMAIL = "omarlaydekel@outlook.com"
+_FREE_DAYS = 7
+_FREE_CLIPS = 10
+_PRO_PRICES = {"monthly": 9.99, "yearly": 100.0}
+_PRO_DAYS = {"monthly": 30, "yearly": 365}
+_DISPOSABLE = {
+    "mailinator.com", "guerrillamail.com", "guerrillamailblock.com",
+    "10minutemail.com", "tempmail.com", "temp-mail.org", "throwawaymail.com",
+    "yopmail.com", "getnada.com", "trashmail.com", "fakeinbox.com",
+    "sharklasers.com", "dispostable.com", "maildrop.cc", "mohmal.com",
+    "emailondeck.com", "spamgourmet.com", "mytemp.email", "burnermail.io",
+    "pokemail.net", "spam4.me", "bccto.me", "mintemail.com", "mailcatch.com",
+    "tempinbox.com", "discard.email", "mailnesia.com", "mt2009.com",
+    "thankyou2010.com", "trash2009.com", "guerrillamail.info",
+}
+
+
+def _canon_email(email: str) -> str:
+    """Correo canónico anti-duplicados: minúsculas, sin etiquetas +xxx y,
+    en Gmail, sin puntos en la parte local (omar.pena+1@gmail = omarpena@gmail)."""
+    email = (email or "").strip().lower()
+    if "@" not in email:
+        return email
+    local, domain = email.rsplit("@", 1)
+    local = local.split("+", 1)[0]
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "")[:64]
+
+
+def _plan_info(row, conn=None) -> dict:
+    """Estado efectivo del plan de un usuario (free con prueba, pro, owner)."""
+    now = int(time.time())
+    role = row["role"]
+    plan = row["plan"]
+    if role == "admin" or plan == "owner":
+        return {"effective": "owner", "unlimited": True, "clips_used": row["clips_used"] or 0,
+                "clips_limit": None, "clips_left": None, "trial_days_left": None,
+                "trial_end": None, "pro_until": None, "can_generate": True}
+    pro_until = row["pro_until"]
+    if plan == "pro" and (pro_until is None or pro_until > now):
+        return {"effective": "pro", "unlimited": True, "clips_used": row["clips_used"] or 0,
+                "clips_limit": None, "clips_left": None, "trial_days_left": None,
+                "trial_end": None, "pro_until": pro_until, "can_generate": True}
+    # Plan gratuito: la prueba corre desde la aprobación de la cuenta.
+    trial_start = row["trial_start"]
+    if trial_start is None and row["status"] == "active" and conn is not None:
+        trial_start = now
+        conn.execute("UPDATE users SET trial_start = ? WHERE id = ?", (now, row["id"]))
+        conn.commit()
+    used = row["clips_used"] or 0
+    if trial_start is None:
+        return {"effective": "free", "unlimited": False, "clips_used": used,
+                "clips_limit": _FREE_CLIPS, "clips_left": _FREE_CLIPS,
+                "trial_days_left": _FREE_DAYS, "trial_end": None,
+                "pro_until": pro_until, "can_generate": row["status"] == "active"}
+    trial_end = trial_start + _FREE_DAYS * 86400
+    days_left = max(0, (trial_end - now + 86399) // 86400)
+    clips_left = max(0, _FREE_CLIPS - used)
+    expired = now >= trial_end
+    return {"effective": "free", "unlimited": False, "clips_used": used,
+            "clips_limit": _FREE_CLIPS, "clips_left": clips_left,
+            "trial_days_left": days_left, "trial_end": trial_end,
+            "pro_until": pro_until,
+            "can_generate": (not expired) and clips_left > 0}
+
+
+def _log_event(conn, user_id, kind, ip="", fingerprint=""):
+    conn.execute(
+        "INSERT INTO usage_events(user_id, kind, ts, ip, fingerprint) VALUES(?,?,?,?,?)",
+        (user_id, kind, int(time.time()), ip or None, (fingerprint or "")[:128] or None),
+    )
+
+
+def _consume_credit(request: Request, user, kind: str):
+    """Consume 1 clip del plan si procede. Devuelve (ok, info, error)."""
+    conn = _db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        info = _plan_info(row, conn)
+        ip = _client_ip(request)
+        fp = str(request.headers.get("x-fingerprint", ""))[:128]
+        if info["unlimited"]:
+            _log_event(conn, user["id"], kind, ip, fp)
+            conn.commit()
+            return True, info, ""
+        if not info["can_generate"]:
+            if info["trial_end"] and int(time.time()) >= info["trial_end"]:
+                err = "Tu prueba gratuita de 7 días terminó. Pásate a Pro para seguir creando clips sin límites."
+            else:
+                err = "Ya usaste tus 10 clips gratuitos. Pásate a Pro para seguir creando clips sin límites."
+            return False, info, err
+        conn.execute("UPDATE users SET clips_used = clips_used + 1 WHERE id = ?", (user["id"],))
+        _log_event(conn, user["id"], kind, ip, fp)
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        return True, _plan_info(row, conn), ""
+    finally:
+        conn.close()
+
+
+def _refund_credit(user_id):
+    if not user_id:
+        return
+    conn = _db()
+    try:
+        conn.execute(
+            "UPDATE users SET clips_used = MAX(0, clips_used - 1) WHERE id = ?", (user_id,)
+        )
+        _log_event(conn, user_id, "refund")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _dup_flags(conn, row) -> list:
+    """Señales de posible cuenta duplicada para el panel del administrador."""
+    flags = []
+    if row["reg_ip"]:
+        n = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE reg_ip = ? AND id != ?",
+            (row["reg_ip"], row["id"]),
+        ).fetchone()["c"]
+        if n:
+            flags.append(f"Misma IP que {n} cuenta(s) más")
+    if row["fingerprint"]:
+        n = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE fingerprint = ? AND id != ?",
+            (row["fingerprint"], row["id"]),
+        ).fetchone()["c"]
+        if n:
+            flags.append(f"Mismo dispositivo que {n} cuenta(s) más")
+    return flags
+
+
+def _paypal_link(user_email: str, period: str) -> str:
+    from urllib.parse import urlencode
+    amount = _PRO_PRICES[period]
+    item = "Zeux Clip Pro - Mensual" if period == "monthly" else "Zeux Clip Pro - Anual"
+    params = {
+        "cmd": "_xclick-subscriptions",
+        "business": _PAYPAL_EMAIL,
+        "item_name": item,
+        "a3": f"{amount:.2f}",
+        "p3": 1,
+        "t3": "M" if period == "monthly" else "Y",
+        "src": 1,
+        "currency_code": "USD",
+        "custom": user_email,
+        "no_shipping": 1,
+    }
+    return "https://www.paypal.com/cgi-bin/webscr?" + urlencode(params)
+
 
 
 def _hash_pw(password: str, salt_hex: str) -> str:
@@ -515,8 +762,8 @@ def _hash_pw(password: str, salt_hex: str) -> str:
     ).hex()
 
 
-def _public_user(row) -> dict:
-    return {
+def _public_user(row, conn=None, admin=False) -> dict:
+    data = {
         "id": row["id"],
         "email": row["email"],
         "name": row["name"],
@@ -524,7 +771,13 @@ def _public_user(row) -> dict:
         "plan": row["plan"],
         "status": row["status"],
         "created_at": row["created_at"],
+        "plan_info": _plan_info(row, conn),
     }
+    if admin:
+        data["reg_ip"] = row["reg_ip"]
+        data["fingerprint"] = (row["fingerprint"] or "")[:12]
+        data["flags"] = _dup_flags(conn, row) if conn is not None else []
+    return data
 
 
 def _current_user(request: Request):
@@ -570,17 +823,29 @@ def auth_register(request: Request, payload: dict):
         return JSONResponse(status_code=400, content={"ok": False, "error": "Ese correo no es válido."})
     if len(password) < 8:
         return JSONResponse(status_code=400, content={"ok": False, "error": "La contraseña debe tener al menos 8 caracteres."})
+    domain = email.rsplit("@", 1)[-1]
+    if domain in _DISPOSABLE:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Ese tipo de correo temporal no está permitido. Usa un correo permanente."})
+    canon = _canon_email(email)
+    ip = _client_ip(request)
+    fp = str(payload.get("fp", ""))[:128]
     conn = _db()
     try:
-        if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
-            return JSONResponse(status_code=409, content={"ok": False, "error": "Ya existe una cuenta con ese correo."})
+        recientes = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE reg_ip = ? AND created_at > ?",
+            (ip, int(time.time()) - 86400),
+        ).fetchone()["c"]
+        if recientes >= 5:
+            return JSONResponse(status_code=429, content={"ok": False, "error": "Demasiados registros desde esta conexión hoy. Inténtalo mañana o habla con el administrador."})
+        if conn.execute("SELECT 1 FROM users WHERE email = ? OR email_canon = ?", (email, canon)).fetchone():
+            return JSONResponse(status_code=409, content={"ok": False, "error": "Ya existe una cuenta con ese correo (o una variante suya). Cada persona puede tener una sola cuenta."})
         is_owner = email == _ADMIN_EMAIL and not conn.execute(
             "SELECT 1 FROM users WHERE role = 'admin'"
         ).fetchone()
         salt = secrets.token_hex(16)
         conn.execute(
-            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at, terms_accepted_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at, terms_accepted_at, email_canon, reg_ip, fingerprint) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 email,
                 name,
@@ -591,6 +856,9 @@ def auth_register(request: Request, payload: dict):
                 "active" if is_owner else "pending",
                 int(time.time()),
                 int(time.time()),
+                canon,
+                ip or None,
+                fp or None,
             ),
         )
         conn.commit()
@@ -629,8 +897,13 @@ def auth_login(request: Request, payload: dict):
             "INSERT INTO sessions(token, user_id, expires) VALUES(?,?,?)",
             (token, row["id"], int(time.time()) + 30 * 24 * 3600),
         )
+        fp = str(payload.get("fp", ""))[:128]
+        if fp:
+            conn.execute("UPDATE users SET fingerprint = ? WHERE id = ?", (fp, row["id"]))
+        _log_event(conn, row["id"], "login", _client_ip(request), fp)
         conn.commit()
-        return {"ok": True, "token": token, "user": _public_user(row)}
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+        return {"ok": True, "token": token, "user": _public_user(row, conn)}
     finally:
         conn.close()
 
@@ -642,7 +915,11 @@ def auth_me(request: Request):
     user = _current_user(request)
     if user is None:
         return JSONResponse(status_code=401, content={"ok": False})
-    return {"ok": True, "user": _public_user(user)}
+    conn = _db()
+    try:
+        return {"ok": True, "user": _public_user(user, conn)}
+    finally:
+        conn.close()
 
 
 @app.post("/auth/logout")
@@ -669,7 +946,7 @@ def admin_users(request: Request):
     conn = _db()
     try:
         rows = conn.execute("SELECT * FROM users ORDER BY created_at").fetchall()
-        return {"ok": True, "users": [_public_user(r) for r in rows]}
+        return {"ok": True, "users": [_public_user(r, conn, admin=True) for r in rows]}
     finally:
         conn.close()
 
@@ -693,7 +970,28 @@ def admin_user_action(request: Request, user_id: int, payload: dict):
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         elif action == "approve":
-            conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (user_id,))
+            conn.execute(
+                "UPDATE users SET status = 'active', trial_start = COALESCE(trial_start, ?) WHERE id = ?",
+                (int(time.time()), user_id),
+            )
+        elif action == "activate_pro":
+            period = str(payload.get("period", "monthly"))
+            if period not in ("monthly", "yearly"):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "Periodo no válido."})
+            now = int(time.time())
+            base = row["pro_until"] if row["pro_until"] and row["pro_until"] > now else now
+            conn.execute(
+                "UPDATE users SET plan = 'pro', pro_until = ? WHERE id = ?",
+                (base + _PRO_DAYS[period] * 86400, user_id),
+            )
+            conn.execute(
+                "INSERT INTO payments(user_id, provider, period, amount, currency, txn, status, ts, by_admin) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (user_id, "paypal", period, _PRO_PRICES[period], "USD",
+                 str(payload.get("txn", ""))[:80] or None, "confirmed", now, admin["id"]),
+            )
+        elif action == "revoke_pro":
+            conn.execute("UPDATE users SET plan = 'free', pro_until = NULL WHERE id = ?", (user_id,))
         elif action == "suspend":
             if row["id"] == admin["id"]:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "No puedes suspender tu propia cuenta."})
@@ -708,7 +1006,7 @@ def admin_user_action(request: Request, user_id: int, payload: dict):
             return JSONResponse(status_code=400, content={"ok": False, "error": "Acción no válida."})
         conn.commit()
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        return {"ok": True, "user": _public_user(row) if row else None}
+        return {"ok": True, "user": _public_user(row, conn, admin=True) if row else None}
     finally:
         conn.close()
 
@@ -732,16 +1030,18 @@ def admin_create_user(request: Request, payload: dict):
         return JSONResponse(status_code=400, content={"ok": False, "error": "La contraseña debe tener al menos 8 caracteres."})
     conn = _db()
     try:
-        if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+        canon = _canon_email(email)
+        if conn.execute("SELECT 1 FROM users WHERE email = ? OR email_canon = ?", (email, canon)).fetchone():
             return JSONResponse(status_code=409, content={"ok": False, "error": "Ya existe una cuenta con ese correo."})
         salt = secrets.token_hex(16)
         cur = conn.execute(
-            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (email, name, _hash_pw(password, salt), salt, "user", plan, "active", int(time.time())),
+            "INSERT INTO users(email, name, pass_hash, salt, role, plan, status, created_at, email_canon, trial_start) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (email, name, _hash_pw(password, salt), salt, "user", plan, "active",
+             int(time.time()), canon, int(time.time())),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return {"ok": True, "user": _public_user(row)}
+        return {"ok": True, "user": _public_user(row, conn, admin=True)}
     finally:
         conn.close()
